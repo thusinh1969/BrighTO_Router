@@ -766,15 +766,29 @@ impl CompletionReporter {
         }
         self.finished = true;
 
+        // A rejected call produced nothing and was not billed upstream, so it must
+        // not consume the team's budget. Before this, every 503/429/4xx charged the
+        // *estimated* input tokens of the request body — a failed 400 KB prompt
+        // silently burned ~100k tokens of quota per attempt.
+        let failed_without_usage = status >= 400 && estimated;
+
         // Backend bỏ usage -> ước lượng: không bao giờ commit/ghi 0 token.
-        if estimated && input_tokens.saturating_add(output_tokens) == 0 {
+        if estimated && !failed_without_usage && input_tokens.saturating_add(output_tokens) == 0 {
             input_tokens = self.estimated_input_tokens.max(1);
+            output_tokens = 0;
+        }
+        if failed_without_usage {
+            input_tokens = 0;
             output_tokens = 0;
         }
 
         let actual = input_tokens.saturating_add(output_tokens);
         if let Some(res) = self.reservation.take() {
-            res.commit(actual);
+            if failed_without_usage {
+                res.rollback();
+            } else {
+                res.commit(actual);
+            }
         }
         self.concurrency = None; // drop guard -> release slot
 

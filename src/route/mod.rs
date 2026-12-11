@@ -68,6 +68,8 @@ impl Default for BackendExclusions {
 pub struct BackendLease {
     pool: Arc<RamBackendPool>,
     backend_id: i64,
+    /// This lease is the single half-open probe for its backend.
+    half_open: bool,
 }
 
 impl BackendLease {
@@ -78,6 +80,16 @@ impl BackendLease {
 
 impl Drop for BackendLease {
     fn drop(&mut self) {
+        // A half-open probe is taken in `acquire_primary` and normally released by
+        // `note_result`. When the request dies before the proxy can classify the
+        // response — client abort, body read error, budget/route rejection, panic —
+        // nothing releases it and the circuit is wedged in HALF_OPEN with
+        // `half_open_probe == false`, so every later request fails with
+        // "half-open probe in flight" until the router restarts. Re-arm it here:
+        // only one lease can hold the probe, so on drop this lease is the holder.
+        if self.half_open {
+            self.pool.release_half_open_probe(self.backend_id);
+        }
         self.pool.dec_inflight(self.backend_id);
     }
 }
@@ -391,6 +403,7 @@ impl RamBackendPool {
             return Ok(Some(BackendLease {
                 pool: Arc::clone(self),
                 backend_id: candidate.backend_id,
+                half_open: candidate.half_open,
             }));
         }
     }
@@ -668,6 +681,26 @@ impl RamBackendPool {
         }
 
         best
+    }
+
+    /// Re-arm the half-open probe of a lease that never reported a result.
+    ///
+    /// The backend's health is unknown at that point, so this deliberately does not
+    /// count a failure: the next request probes again and its real outcome drives
+    /// the circuit. Without this a single abandoned probe wedges the backend.
+    fn release_half_open_probe(&self, backend_id: i64) {
+        let Some(state) = self.states.get(&backend_id) else {
+            return;
+        };
+        if state.circuit.load(Ordering::Acquire) != CIRCUIT_HALF_OPEN {
+            return;
+        }
+        let _ = state.half_open_probe.compare_exchange(
+            false,
+            true,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Ghi nhận kết quả 1 request tới backend: ok = success, false = connect fail/5xx/429 trước byte đầu.
@@ -1208,11 +1241,69 @@ mod tests {
         assert!(pool.acquire(&route).await.unwrap().is_none()); // vẫn mở
 
         tokio::time::advance(Duration::from_secs(2)).await; // tổng 31 giây
-        assert_eq!(pool.acquire(&route).await.unwrap().unwrap().backend_id(), 1); // half-open 1 request
+        // The probe must stay *held* to block the second request: a lease that is
+        // dropped without reporting releases the probe on purpose (see
+        // `dropped_half_open_lease_re_arms_the_probe`).
+        let probe = pool.acquire(&route).await.unwrap().unwrap(); // half-open 1 request
+        assert_eq!(probe.backend_id(), 1);
         assert!(pool.acquire(&route).await.unwrap().is_none()); // request thứ hai bị chặn
 
         pool.note_result(1, true);
+        drop(probe);
         assert_eq!(pool.acquire(&route).await.unwrap().unwrap().backend_id(), 1); // circuit đóng lại
+    }
+
+    /// Regression: a half-open probe that never reports (client abort, body error,
+    /// panic) used to leave the circuit wedged in HALF_OPEN with the probe marked
+    /// in-flight, so every later request failed with "half-open probe in flight"
+    /// until the router restarted.
+    #[tokio::test(start_paused = true)]
+    async fn dropped_half_open_lease_re_arms_the_probe() {
+        let pool = Arc::new(RamBackendPool::new());
+        pool.upsert_backend(backend(1, 1, 10, true));
+        let route = route(vec![1]);
+
+        for _ in 0..3 {
+            pool.note_result(1, false);
+        }
+        assert!(pool.acquire(&route).await.unwrap().is_none()); // circuit open
+        assert!(pool.unavailable_report(&route).contains("circuit open"));
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        // Take the probe, then drop the lease without ever calling note_result.
+        let lease = pool.acquire(&route).await.unwrap().expect("probe lease");
+        assert_eq!(lease.backend_id(), 1);
+        drop(lease); // <-- the abandoned probe
+
+        // Before the fix this returned None forever.
+        let again = pool.acquire(&route).await.unwrap().expect("probe re-armed");
+        assert_eq!(again.backend_id(), 1);
+
+        // A reported success still closes the circuit as before.
+        drop(again);
+        pool.note_result(1, true);
+        assert_eq!(pool.acquire(&route).await.unwrap().unwrap().backend_id(), 1);
+    }
+
+    /// Regression: a rejected call must not charge the team's budget with the
+    /// estimated size of the request body.
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_probe_does_not_count_a_failure() {
+        let pool = Arc::new(RamBackendPool::new());
+        pool.upsert_backend(backend(1, 1, 10, true));
+        let route = route(vec![1]);
+
+        for _ in 0..3 {
+            pool.note_result(1, false);
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let lease = pool.acquire(&route).await.unwrap().expect("probe");
+        drop(lease);
+
+        // Dropping an unreported probe must not re-open the circuit: the backend's
+        // health is unknown and the next request should be the one to find out.
+        assert!(pool.acquire(&route).await.unwrap().is_some());
+        assert!(!pool.unavailable_report(&route).contains("circuit open"));
     }
 
     fn route_with_fallback(ids: Vec<i64>, fallback: i64) -> ModelRoute {

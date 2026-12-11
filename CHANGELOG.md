@@ -6,6 +6,53 @@ versions follow the `Cargo.toml` release line (`1.3.x`).
 
 ---
 
+## [1.3.7] — 2026-12-11
+
+Two long-standing defects behind the "Gemini is all 503s" and "tokens keep
+disappearing" reports.
+
+### Fixed
+
+- **A half-open probe that was never reported wedged the backend forever.** The
+  circuit breaker admits exactly one probe request when the open window expires:
+  `acquire_primary` takes `half_open_probe` (`true -> false`) and `note_result`
+  gives it back. `BackendLease::drop` only decremented `inflight`, so any request
+  that ended before the proxy could classify the response — client abort, body
+  read error, budget or route rejection, panic — left the probe taken. The circuit
+  then stayed in `HALF_OPEN` with `half_open_probe == false`, which means every
+  later request failed with
+
+  ```
+  no healthy backend available: backend 3: half-open probe in flight
+  ```
+
+  until the router was restarted. All three Gemini routes were stuck in exactly
+  this state. The lease now carries whether it holds the probe and re-arms it on
+  drop when nothing reported a result. Re-arming deliberately does not count a
+  failure — the backend's health is unknown at that point, and the next request's
+  real outcome should drive the circuit.
+
+- **A rejected request charged the team's budget.** `finish` filled in
+  `estimated_input_tokens` whenever the upstream reported no usage and committed
+  that to the reservation, without looking at the status. A failed request was
+  therefore billed for the size of its prompt: two Gemini 503s had burned
+  **810,368 input tokens** that were never sent to the model. Error responses whose
+  usage is only estimated now commit nothing (the reservation rolls back) and the
+  ledger records `0/0`; real usage reported by a provider on an error status is
+  still committed, because some providers do bill partial output.
+
+### Tests
+
+- `dropped_half_open_lease_re_arms_the_probe` — dropping a probe lease without
+  `note_result` must let the next request through (it used to hang forever).
+- `abandoned_probe_does_not_count_a_failure` — an unreported drop must not count
+  against the circuit.
+- `circuit_opens_after_3_failures_and_half_opens_after_30s` now holds the probe
+  lease while asserting the second request is blocked, which is the actual
+  invariant.
+
+---
+
 ## [1.3.6] — 2026-11-27
 
 The real cause of the "400 tooling nonstop" reports: streamed parallel tool calls
