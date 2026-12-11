@@ -11,6 +11,7 @@ pub mod contract;
 pub mod gemini;
 pub mod handlers;
 pub mod ledger;
+pub mod limits;
 pub mod metrics;
 pub mod proxy;
 pub mod route;

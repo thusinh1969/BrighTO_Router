@@ -6,6 +6,47 @@ versions follow the `Cargo.toml` release line (`1.3.x`).
 
 ---
 
+## [1.3.8] — 2026-12-11
+
+The router published each model's output ceiling in `/v1/models` and then never
+applied it, so callers had to know every model's limit themselves.
+
+### Fixed
+
+- **`max_tokens` was never filled in from the route metadata.** A request that
+  omitted it inherited the provider default — a few thousand tokens on most
+  upstreams — and a thinking model spent the whole budget on reasoning and
+  returned `content: ""`, which reads as "the model answered nothing". A request
+  that asked for more than the model serves was forwarded untouched and rejected
+  upstream (`max_tokens: 262144 > 128000`). The new `limits` module applies
+  `max_output_tokens` to every buffered chat body:
+
+  | request | before | after |
+  |---|---|---|
+  | no `max_tokens` | provider default | filled with the model's ceiling |
+  | `max_tokens` above the ceiling | forwarded, upstream 4xx | clamped to the ceiling |
+  | `max_tokens` below the ceiling | kept | kept (the caller decides) |
+
+  The ceiling is `max_output_tokens` capped by `context_tokens`, because a model
+  cannot emit more tokens than it can attend to. It runs before the Claude bridge
+  translates the request, since `anthropic_to_openai` rejects a body without
+  `max_tokens`. Non-chat protocols (embeddings, rerank, systemone) are untouched.
+
+### Changed
+
+- Route metadata corrected to the real ceilings: `claude-sonnet-5-5` and
+  `claude-haiku-5-5` advertised `262144` output tokens, which the API rejects
+  (128000 real); `inclusionai/lingsante-3.1-air-vl` advertised more output tokens
+  than its context window.
+
+### Tests
+
+Seven `limits::tests` cases: fill when absent, fill for Anthropic and Gemini
+protocols, clamp above the ceiling, keep below it, `max_completion_tokens`
+handling, output capped by context, and non-chat protocols untouched.
+
+---
+
 ## [1.3.7] — 2026-12-11
 
 Two long-standing defects behind the "Gemini is all 503s" and "tokens keep

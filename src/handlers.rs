@@ -797,6 +797,34 @@ async fn handle_generate(
     // Claude CLI / Claude Code request: fully buffer, translate Anthropic
     // Messages -> OpenAI Chat, and switch the upstream path. The public model
     // name is preserved for auth/route selection and rewritten by the normal
+    // Fill in / clamp the model's own output ceiling. The route metadata already
+    // carries it, so no client (and no agent loop) has to hardcode 128k for Claude
+    // or 64k for a 26B model — and a request that omits `max_tokens` no longer
+    // inherits the provider default and comes back empty from thinking models.
+    if let Some(max_output) = route.max_output_tokens {
+        let limited = match &proxy_body {
+            ProxyRequestBody::Buffered(current) => {
+                serde_json::from_slice::<serde_json::Value>(current)
+                    .ok()
+                    .and_then(|mut value| {
+                        let changed = crate::limits::apply_output_limit(
+                            &mut value,
+                            max_output,
+                            route.context_tokens,
+                            protocol,
+                        );
+                        changed
+                            .then(|| serde_json::to_vec(&value).ok())
+                            .flatten()
+                            .map(Bytes::from)
+                    })
+            }
+            ProxyRequestBody::Streaming { .. } => None,
+        };
+        if let Some(bytes) = limited {
+            proxy_body = ProxyRequestBody::Buffered(bytes);
+        }
+    }
     // provider-model path below or by the proxy for group endpoints.
     let mut bridge_context: Option<bridge::BridgeContext> = None;
     if bridge_request {
