@@ -770,11 +770,15 @@ async fn handle_generate(
     // "streaming upload requires no model or adapter body rewrite" thay vì được phục vụ.
     // Bridge requests are always buffered because the body is translated and its
     // `model`/`stream_options` fields change.
+    // Gemini upstream => the body must be normalized even when the route declares
+    // `openai_chat`; Google 400s on every field it does not implement.
+    let gemini_upstream =
+        protocol == ProviderProtocol::GeminiChat || state.backends.has_gemini_upstream(&route);
     let allow_streaming_upload = !bridge_request
         && route.backend_ids.len() == 1
         && route.fallback_backend_id.is_none()
         && route.endpoints.is_empty()
-        && !json_proxy_body_needs_rewrite(&route, model, protocol)
+        && !json_proxy_body_needs_rewrite(&route, model, protocol, gemini_upstream)
         && !route.deepseek_compat
         && protocol != ProviderProtocol::SystemOne;
     let body_len = incoming.body_len();
@@ -876,9 +880,10 @@ async fn handle_generate(
     // stays narrow: it must not need body mutation.
     match &proxy_body {
         ProxyRequestBody::Buffered(body) => {
-            if route.endpoints.is_empty() && json_proxy_body_needs_rewrite(&route, model, protocol)
+            if route.endpoints.is_empty()
+                && json_proxy_body_needs_rewrite(&route, model, protocol, gemini_upstream)
             {
-                if let Some(b) = rewrite_json_proxy_body(body, &route, protocol) {
+                if let Some(b) = rewrite_json_proxy_body(body, &route, protocol, gemini_upstream) {
                     proxy_body = ProxyRequestBody::Buffered(Bytes::from(b));
                 } else {
                     return fail(
@@ -1229,9 +1234,10 @@ fn json_proxy_body_needs_rewrite(
     route: &ModelRoute,
     public_model: &str,
     protocol: ProviderProtocol,
+    gemini_upstream: bool,
 ) -> bool {
     route.provider_model_name != public_model
-        || protocol == ProviderProtocol::GeminiChat
+        || gemini_upstream
         || matches!(
             protocol,
             ProviderProtocol::QwenRerank | ProviderProtocol::VoyageRerank
@@ -1243,10 +1249,11 @@ fn rewrite_json_proxy_body(
     body: &[u8],
     route: &ModelRoute,
     protocol: ProviderProtocol,
+    gemini_upstream: bool,
 ) -> Option<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let mut changed = false;
-    if protocol == ProviderProtocol::GeminiChat {
+    if gemini_upstream {
         // Gemini validates the payload strictly; drop the fields it does not implement.
         changed |= crate::gemini::normalize_request(&mut value);
         // Tool calls must carry the thought_signature Gemini issued; generic clients drop
@@ -1329,7 +1336,7 @@ fn rewrite_model_field(body: &[u8], new_model: &str) -> Option<Vec<u8>> {
         deepseek_compat: false,
         endpoints: std::collections::HashMap::new(),
     };
-    rewrite_json_proxy_body(body, &route, ProviderProtocol::OpenAiChat)
+    rewrite_json_proxy_body(body, &route, ProviderProtocol::OpenAiChat, false)
 }
 
 fn generate_request_id() -> String {
@@ -1477,7 +1484,7 @@ mod tests {
     fn voyage_rerank_rewrite_maps_top_n_to_top_k() {
         let body = br#"{"model":"public-rerank","query":"router speed","documents":["fast","slow"],"top_n":1}"#;
         let route = route_for_test("rerank-2.5-lite");
-        let out = rewrite_json_proxy_body(body, &route, ProviderProtocol::VoyageRerank)
+        let out = rewrite_json_proxy_body(body, &route, ProviderProtocol::VoyageRerank, false)
             .expect("rewrite voyage rerank");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "rerank-2.5-lite");
@@ -1489,7 +1496,7 @@ mod tests {
     fn qwen_text_rerank_rewrite_uses_dashscope_shape() {
         let body = br#"{"model":"public-rerank","query":"router speed","documents":["fast","slow"],"top_n":1}"#;
         let route = route_for_test("qwen3.7-text-rerank");
-        let out = rewrite_json_proxy_body(body, &route, ProviderProtocol::QwenRerank)
+        let out = rewrite_json_proxy_body(body, &route, ProviderProtocol::QwenRerank, false)
             .expect("rewrite qwen rerank");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "qwen3.7-text-rerank");
@@ -1503,7 +1510,7 @@ mod tests {
     fn qwen3_rerank_keeps_flat_compatible_shape() {
         let body = br#"{"model":"public-rerank","query":"router speed","documents":["fast","slow"],"top_n":1}"#;
         let route = route_for_test("qwen3-rerank");
-        let out = rewrite_json_proxy_body(body, &route, ProviderProtocol::QwenRerank)
+        let out = rewrite_json_proxy_body(body, &route, ProviderProtocol::QwenRerank, false)
             .expect("rewrite qwen3 rerank");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "qwen3-rerank");

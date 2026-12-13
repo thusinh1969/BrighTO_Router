@@ -6,6 +6,49 @@ versions follow the `Cargo.toml` release line (`1.3.x`).
 
 ---
 
+## [1.3.9] — 2026-12-13
+
+Every Gemini call from a client that sends the usual OpenAI fields failed with
+`400 Invalid JSON payload received. Unknown name "store": Cannot find field.`
+
+### Fixed
+
+- **Gemini body normalization was keyed on the route's declared protocol.** Only
+  routes declaring `protocol: gemini_chat` had `store`/`seed`/… stripped, so the
+  two routes pointing at the same Gemini backend but declaring `openai_chat`
+  forwarded those fields and Google rejected every request. Detection now also
+  looks at the backend host (`generativelanguage.googleapis.com`), so a route
+  cannot point at Gemini and skip normalization by declaring the wrong protocol.
+  The thought-signature injection and the streaming `tool_calls` index fixer are
+  keyed the same way.
+
+- **The strip list was missing fields Google rejects.** Verified against
+  `gemini-4-argon`, `gemini-4-carbon` and `gemini-4-hydrogen` with a 34-case
+  matrix (102 requests). `presence_penalty` used to be accepted and is rejected
+  now; `best_of`, `suffix` and `echo` are rejected too. All four are stripped.
+
+- **Legacy function calling is translated instead of forwarded.** `functions` and
+  `function_call` are documented as deprecated-but-supported, yet this endpoint
+  rejects the names. They are now translated into `tools` and `tool_choice`, so a
+  client on the pre-tools API keeps its tool access instead of getting a 400 or
+  silently losing tools. Existing `tools` are never overwritten.
+
+### Tests
+
+Three new `gemini::tests`: the full rejected-field list is stripped, legacy
+`functions`/`function_call` become `tools`/`tool_choice`, and an existing `tools`
+array survives a legacy `functions` field.
+
+### Verification
+
+34 cases × 3 Gemini routes = 102 requests, all green: basic calls, both token
+limits, huge `max_tokens`, temperature/top_p/stop/user, system messages, unicode,
+streaming with and without `stream_options`, tools, parallel tools, vision
+(`image_url` base64), streaming tool calls, every rejected field individually,
+all of them together, a null-valued field, and multi-turn history.
+
+---
+
 ## [1.3.8] — 2026-12-11
 
 The router published each model's output ceiling in `/v1/models` and then never

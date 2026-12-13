@@ -1850,7 +1850,8 @@ pub async fn proxy_forward(
                     backend.format,
                     ctx.bridge.clone(),
                     ctx.route.deepseek_compat,
-                    ctx.protocol == ProviderProtocol::GeminiChat,
+                    ctx.protocol == ProviderProtocol::GeminiChat
+                        || crate::route::is_gemini_host(&backend.base_url),
                     reporter,
                 )
                 .await;

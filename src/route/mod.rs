@@ -703,6 +703,30 @@ impl RamBackendPool {
         );
     }
 
+    /// True when any backend of `route` is Google's Gemini endpoint.
+    ///
+    /// Gemini validates payloads strictly and rejects fields it does not implement,
+    /// so the request body must be normalized for it. Keying that on the route's
+    /// declared protocol is not enough: a route can point at Gemini while declaring
+    /// `openai_chat`, and then `store`/`seed` reach Google and every call 400s with
+    /// `Invalid JSON payload received. Unknown name "store"`.
+    pub fn has_gemini_upstream(&self, route: &ModelRoute) -> bool {
+        route
+            .backend_ids
+            .iter()
+            .chain(route.fallback_backend_id.iter())
+            .any(|backend_id| {
+                self.states.get(backend_id).is_some_and(|state| {
+                    state
+                        .base_url
+                        .read()
+                        .ok()
+                        .and_then(|url| url.clone())
+                        .is_some_and(|url| is_gemini_host(&url))
+                })
+            })
+    }
+
     /// Ghi nhận kết quả 1 request tới backend: ok = success, false = connect fail/5xx/429 trước byte đầu.
     pub fn note_result(&self, backend_id: i64, ok: bool) {
         let Some(state) = self.states.get(&backend_id) else {
@@ -867,6 +891,13 @@ impl Default for RamBackendPool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// True when the URL belongs to Google's Generative Language API.
+pub fn is_gemini_host(base_url: &str) -> bool {
+    base_url
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com")
 }
 
 /// True nếu base_url là local/private (loopback hoặc RFC1918) — tức là backend không cần
