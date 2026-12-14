@@ -6,6 +6,36 @@ versions follow the `Cargo.toml` release line (`1.3.x`).
 
 ---
 
+## [1.3.10] — 2026-12-14
+
+### Fixed
+
+- **1.3.8 filled `max_tokens` into every chat route.** Model families that reject
+  the sibling field broke outright — `gpt-6-*` answers
+  `Unsupported parameter: 'max_tokens' is not supported with this model. Use
+  'max_completion_tokens' instead.` — so a caller that omitted the field went from
+  working to a 400, and tool calls with it. The fill now happens only where the
+  name is known to be correct: `anthropic_messages` (the bridge requires
+  `max_tokens`) and Gemini upstreams (which accept it and otherwise answer with an
+  empty message from a thinking model). Every other OpenAI-compatible route is
+  only **clamped**; a field the caller did not send is never invented.
+
+### Tests
+
+`never_fills_a_field_the_caller_did_not_use`: no field injected for a plain
+OpenAI route, while clamping still applies to a field the caller did send.
+
+### Verified
+
+Tool calls across every chat route: claude-sonnet-5-5, claude-haiku-5-5,
+qwen4-max, kimi-k3, qwen3.8-flash, google/gemma-4-31B-it,
+inclusionai/lingsante-3.1-air-vl, gemini-4-argon/carbon/hydrogen and
+OpenRouter/deepseek-v4.1-flash-1017 all return `tool_calls`. `gpt-6-luna`
+returns them once `reasoning_effort` is `"none"`, which its API requires for
+function tools on `/v1/chat/completions`.
+
+---
+
 ## [1.3.9] — 2026-12-13
 
 Every Gemini call from a client that sends the usual OpenAI fields failed with

@@ -811,11 +811,19 @@ async fn handle_generate(
                 serde_json::from_slice::<serde_json::Value>(current)
                     .ok()
                     .and_then(|mut value| {
+                        // Only Anthropic and Gemini get a filled-in limit: every other
+                        // OpenAI-compatible family may reject a field the caller did
+                        // not send (gpt-6 answers "max_tokens is not supported").
+                        let fill = matches!(
+                            protocol,
+                            ProviderProtocol::AnthropicMessages | ProviderProtocol::GeminiChat
+                        ) || gemini_upstream;
                         let changed = crate::limits::apply_output_limit(
                             &mut value,
                             max_output,
                             route.context_tokens,
                             protocol,
+                            fill,
                         );
                         changed
                             .then(|| serde_json::to_vec(&value).ok())

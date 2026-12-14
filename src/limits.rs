@@ -27,12 +27,20 @@ pub fn protocol_has_output_limit(protocol: ProviderProtocol) -> bool {
 
 /// Fill in or clamp the output-token limit of a chat request body.
 ///
-/// * neither field present → insert `max_tokens = ceiling`
 /// * a field present and above the ceiling → clamp it
 /// * a field present and within the ceiling → left untouched, the caller decides
+/// * neither field present and `fill` is set → insert `max_tokens = ceiling`
 ///
 /// `ceiling` is the route's `max_output_tokens`, reduced by its context window:
 /// a model cannot emit more tokens than it can attend to.
+///
+/// `fill` must stay false for plain OpenAI-compatible routes. Some model families
+/// reject the sibling field outright — `gpt-6-*` answers
+/// `Unsupported parameter: 'max_tokens' is not supported with this model. Use
+/// 'max_completion_tokens' instead.` — so guessing a name the caller did not ask
+/// for turns a working tool call into a 400. Fill only where the name is known to
+/// be right: Anthropic (the bridge requires `max_tokens`) and Gemini (which
+/// accepts it and otherwise answers with an empty message from a thinking model).
 ///
 /// Returns `true` when the body changed.
 pub fn apply_output_limit(
@@ -40,6 +48,7 @@ pub fn apply_output_limit(
     max_output: i64,
     context: Option<i64>,
     protocol: ProviderProtocol,
+    fill: bool,
 ) -> bool {
     if !protocol_has_output_limit(protocol) {
         return false;
@@ -59,6 +68,9 @@ pub fn apply_output_limit(
         .collect();
 
     if present.is_empty() {
+        if !fill {
+            return false;
+        }
         obj.insert("max_tokens".to_string(), Value::from(ceiling));
         return true;
     }
@@ -89,7 +101,8 @@ mod tests {
             &mut body,
             65_536,
             Some(262_144),
-            ProviderProtocol::OpenAiChat
+            ProviderProtocol::OpenAiChat,
+            true
         ));
         assert_eq!(body["max_tokens"], json!(65_536));
     }
@@ -101,7 +114,7 @@ mod tests {
             ProviderProtocol::GeminiChat,
         ] {
             let mut body = json!({"messages": []});
-            assert!(apply_output_limit(&mut body, 128_000, None, protocol));
+            assert!(apply_output_limit(&mut body, 128_000, None, protocol, true));
             assert_eq!(body["max_tokens"], json!(128_000));
         }
     }
@@ -113,7 +126,8 @@ mod tests {
             &mut body,
             128_000,
             None,
-            ProviderProtocol::OpenAiChat
+            ProviderProtocol::OpenAiChat,
+            true
         ));
         assert_eq!(body["max_tokens"], json!(128_000));
     }
@@ -125,7 +139,8 @@ mod tests {
             &mut body,
             128_000,
             None,
-            ProviderProtocol::OpenAiChat
+            ProviderProtocol::OpenAiChat,
+            true
         ));
         assert_eq!(body["max_tokens"], json!(64));
     }
@@ -137,7 +152,8 @@ mod tests {
             &mut body,
             131_072,
             None,
-            ProviderProtocol::OpenAiChat
+            ProviderProtocol::OpenAiChat,
+            true
         ));
         assert_eq!(body["max_completion_tokens"], json!(131_072));
         assert!(body.get("max_tokens").is_none());
@@ -150,9 +166,37 @@ mod tests {
             &mut body,
             262_144,
             Some(131_072),
-            ProviderProtocol::OpenAiChat
+            ProviderProtocol::OpenAiChat,
+            true
         ));
         assert_eq!(body["max_tokens"], json!(131_072));
+    }
+
+    /// Regression: filling `max_tokens` for a model that only accepts
+    /// `max_completion_tokens` turned every tool call into a 400.
+    #[test]
+    fn never_fills_a_field_the_caller_did_not_use() {
+        let mut body = json!({"model": "gpt-6-luna", "messages": [], "tools": []});
+        assert!(!apply_output_limit(
+            &mut body,
+            262_144,
+            None,
+            ProviderProtocol::OpenAiChat,
+            false
+        ));
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("max_completion_tokens").is_none());
+
+        // Clamping still applies when the caller did ask for a field.
+        let mut asked = json!({"max_completion_tokens": 999_999});
+        assert!(apply_output_limit(
+            &mut asked,
+            262_144,
+            None,
+            ProviderProtocol::OpenAiChat,
+            false
+        ));
+        assert_eq!(asked["max_completion_tokens"], json!(262_144));
     }
 
     #[test]
@@ -163,7 +207,7 @@ mod tests {
             ProviderProtocol::OpenAiRerank,
             ProviderProtocol::SystemOne,
         ] {
-            assert!(!apply_output_limit(&mut body, 4_096, None, protocol));
+            assert!(!apply_output_limit(&mut body, 4_096, None, protocol, true));
         }
         assert!(body.get("max_tokens").is_none());
     }
