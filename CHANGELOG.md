@@ -6,6 +6,27 @@ versions follow the `Cargo.toml` release line (`1.3.x`).
 
 ---
 
+## [1.3.11] — 2026-12-15
+
+### Fixed
+
+- **A streamed Gemini tool call ended with `finish_reason: "stop"` instead of
+  `"tool_calls"`.** Non-streaming calls were already mapped correctly, so this only
+  showed up in streaming agents — and only when a tool call was made. OpenAI's
+  contract says `tool_calls` there; a client that reads `stop` treats the turn as
+  finished without the calls. That is the "switching between DeepSeek and Gemini
+  fails with `Provider finish_reason: malformed_response`" report: switching model
+  in a tool-calling loop is exactly when a streamed tool call happens. The SSE
+  rewriter now tracks whether any `tool_calls` fragment was seen and rewrites the
+  closing `stop` to `tool_calls`; a plain text stream still ends with `stop`.
+
+### Tests
+
+`marks_a_streamed_tool_call_with_finish_reason_tool_calls` and
+`keeps_stop_when_no_tool_call_was_streamed`.
+
+---
+
 ## [1.3.10] — 2026-12-14
 
 ### Fixed

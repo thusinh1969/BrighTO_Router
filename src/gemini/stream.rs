@@ -32,6 +32,9 @@ struct Numbering {
     next_index: u64,
     /// Index most recently seen, for fragments that carry neither index nor id.
     last_index: Option<u64>,
+    /// A `tool_calls` fragment was seen in this stream. The final chunk must then
+    /// report `finish_reason: "tool_calls"`, not `"stop"`.
+    saw_tool_calls: bool,
 }
 
 /// Incremental SSE rewriter: chunks may split a line, so buffer the tail.
@@ -102,36 +105,48 @@ fn assign(numbering: &mut Numbering, value: &mut Value) -> bool {
     };
     let mut changed = false;
     for choice in choices {
-        let Some(calls) = choice
+        if let Some(calls) = choice
             .get_mut("delta")
             .and_then(|delta| delta.get_mut("tool_calls"))
             .and_then(Value::as_array_mut)
-        else {
-            continue;
-        };
-        for call in calls {
-            let Some(object) = call.as_object_mut() else {
-                continue;
-            };
-            if let Some(index) = object.get("index").and_then(Value::as_u64) {
+        {
+            numbering.saw_tool_calls = true;
+            for call in calls {
+                let Some(object) = call.as_object_mut() else {
+                    continue;
+                };
+                if let Some(index) = object.get("index").and_then(Value::as_u64) {
+                    numbering.last_index = Some(index);
+                    continue;
+                }
+                let index = match object.get("id").and_then(Value::as_str).map(str::to_owned) {
+                    Some(id) => match numbering.by_id.get(&id) {
+                        Some(existing) => *existing,
+                        None => {
+                            let index = numbering.next_index;
+                            numbering.next_index += 1;
+                            numbering.by_id.insert(id, index);
+                            index
+                        }
+                    },
+                    // No id: a continuation fragment of the call already in flight.
+                    None => numbering.last_index.unwrap_or(0),
+                };
                 numbering.last_index = Some(index);
-                continue;
+                object.insert("index".to_string(), Value::from(index));
+                changed = true;
             }
-            let index = match object.get("id").and_then(Value::as_str).map(str::to_owned) {
-                Some(id) => match numbering.by_id.get(&id) {
-                    Some(existing) => *existing,
-                    None => {
-                        let index = numbering.next_index;
-                        numbering.next_index += 1;
-                        numbering.by_id.insert(id, index);
-                        index
-                    }
-                },
-                // No id: a continuation fragment of the call already in flight.
-                None => numbering.last_index.unwrap_or(0),
-            };
-            numbering.last_index = Some(index);
-            object.insert("index".to_string(), Value::from(index));
+        }
+        // The streamed tool call ends with `finish_reason: "stop"` from Gemini even
+        // though function calls were emitted. OpenAI's contract says `tool_calls`
+        // here: a client that sees `stop` treats the turn as finished without the
+        // calls (Claude Code and the Anthropic bridge report malformed_response).
+        if numbering.saw_tool_calls
+            && choice.get("finish_reason").and_then(Value::as_str) == Some("stop")
+        {
+            if let Some(object) = choice.as_object_mut() {
+                object.insert("finish_reason".to_string(), Value::from("tool_calls"));
+            }
             changed = true;
         }
     }
@@ -177,6 +192,34 @@ mod tests {
                 json!(expected)
             );
         }
+    }
+
+    /// Regression: Gemini ends a streamed tool call with `finish_reason: "stop"`,
+    /// which clients read as "the turn finished without calling anything".
+    #[test]
+    fn marks_a_streamed_tool_call_with_finish_reason_tool_calls() {
+        let mut indexer = ToolCallIndexer::new();
+        feed_line(
+            &mut indexer,
+            json!({"choices": [{"delta": {"tool_calls": [{
+                "id": "call_a", "type": "function", "function": {"name": "read_file"}
+            }]}, "finish_reason": null}]}),
+        );
+        let out = feed_line(
+            &mut indexer,
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        );
+        assert_eq!(parse(&out)["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn keeps_stop_when_no_tool_call_was_streamed() {
+        let mut indexer = ToolCallIndexer::new();
+        let out = feed_line(
+            &mut indexer,
+            json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}),
+        );
+        assert_eq!(parse(&out)["choices"][0]["finish_reason"], json!("stop"));
     }
 
     #[test]
