@@ -13,6 +13,7 @@ ssl/*
 *.p12
 
 # runtime/generated artifacts
+docker-compose.override.yml
 backups/
 ledger_fallback.jsonl
 bench/results/

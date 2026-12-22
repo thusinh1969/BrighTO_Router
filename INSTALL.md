@@ -315,6 +315,26 @@ docker compose up -d --force-recreate router
 
 After that one restart, edit `static/index.html` and refresh the browser. Rebuild Docker only when Rust code changes or when you want the final Portal baked into the production image.
 
+## Optional local Compose overrides
+
+Keep machine-local mounts (a private CA bundle, extra host paths, or a custom static directory) in `docker-compose.override.yml` at the repository root. Do not edit the shared base `docker-compose.yml` for a single machine. `./start.sh` loads the override automatically when it exists, and plain `docker compose` does the same. The override file is git-ignored so local paths and certificates never enter Git.
+
+For example, to trust an edge CA inside the router while leaving the base Compose file unchanged:
+
+```yaml
+services:
+  router:
+    volumes:
+      - type: bind
+        source: ./ssl/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Put the bundle under `ssl/` (already ignored). `create_host_path: false` makes Docker fail clearly if the file is missing instead of silently creating a directory. Recreate the router after changing the override: `./start.sh restart` or `docker compose up -d --no-deps --force-recreate router`. PostgreSQL and other services are unaffected.
+
 ## Files operators usually edit
 
 | File | Purpose |
@@ -322,6 +342,7 @@ After that one restart, edit `static/index.html` and refresh the browser. Rebuil
 | `.env` | Local Docker runtime secrets and settings. |
 | `.env.example` | Template for first-time installs. |
 | `docker-compose.yml` | Local/server Compose runtime. |
+| `docker-compose.override.yml` | Optional, git-ignored local Compose overrides. |
 | `k8s/*.yaml` | Minimal Kubernetes starter manifests. |
 | `scripts/seed_defaults.sql` | Default team and provider template seed. Safe to rerun. |
 

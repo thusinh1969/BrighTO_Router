@@ -6,6 +6,7 @@ cd "$ROOT"
 
 COMPOSE="${COMPOSE:-docker compose}"
 COMPOSE_FILE_PATH="${COMPOSE_FILE_PATH:-$ROOT/docker-compose.yml}"
+COMPOSE_OVERRIDE_PATH="${COMPOSE_OVERRIDE_PATH:-$ROOT/docker-compose.override.yml}"
 ENV_FILE="$ROOT/.env"
 DEFAULT_URL="postgres://brighto_router:brighto_router_dev@127.0.0.1:55432/brighto_router"
 # First-run admin must work from the URL printed by the installer. The admin
@@ -233,8 +234,12 @@ load_env() {
 
 compose() {
   [[ -f "$COMPOSE_FILE_PATH" ]] || fail "docker-compose.yml not found at $COMPOSE_FILE_PATH"
+  local -a compose_files=(-f "$COMPOSE_FILE_PATH")
+  if [[ -f "$COMPOSE_OVERRIDE_PATH" ]]; then
+    compose_files+=(-f "$COMPOSE_OVERRIDE_PATH")
+  fi
   # shellcheck disable=SC2086
-  $COMPOSE -f "$COMPOSE_FILE_PATH" "$@"
+  $COMPOSE "${compose_files[@]}" "$@"
 }
 
 ensure_runtime_dirs() {
